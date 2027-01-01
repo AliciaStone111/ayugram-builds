@@ -7,9 +7,11 @@ on:
   push:
     branches:
       - main
+      - offline/v3-9-r4
     paths:
       - .github/workflows/ayugram-offline-native-v3-9-r3-j4.yml
       - commentary/**
+      - '!commentary/**.md'
 
 permissions:
   contents: read
