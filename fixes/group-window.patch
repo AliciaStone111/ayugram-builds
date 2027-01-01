@@ -1,0 +1,705 @@
+diff --git a/Telegram/SourceFiles/apiwrap.cpp b/Telegram/SourceFiles/apiwrap.cpp
+index 795657f..e5d0089 100644
+--- a/Telegram/SourceFiles/apiwrap.cpp
++++ b/Telegram/SourceFiles/apiwrap.cpp
+@@ -3808,7 +3808,9 @@ void ApiWrap::sendAction(const SendAction &action) {
+ 		} else {
+ 			_session->data().histories().readInbox(action.history);
+ 		}
+-		action.history->getReadyFor(ShowAtTheEndMsgId);
++		if (!action.history->keepAyuGroupPositionOnSend()) {
++			action.history->getReadyFor(ShowAtTheEndMsgId);
++		}
+ 	}
+ 	_sendActions.fire_copy(action);
+ }
+diff --git a/Telegram/SourceFiles/ayu/data/ayu_database.cpp b/Telegram/SourceFiles/ayu/data/ayu_database.cpp
+index 7512e67..e4fc64b 100644
+--- a/Telegram/SourceFiles/ayu/data/ayu_database.cpp
++++ b/Telegram/SourceFiles/ayu/data/ayu_database.cpp
+@@ -12,9 +12,13 @@
+ 
+ #include <algorithm>
+ #include <map>
++#include <mutex>
++#include <thread>
++#include <deque>
++#include <condition_variable>
+ 
+ using namespace sqlite_orm;
+-auto storage = make_storage(
++thread_local auto storage = make_storage(
+ 	"./tdata/ayudata.db",
+ 	make_table<SchemaVersion>(
+ 		"SchemaVersion",
+@@ -26,6 +30,10 @@ auto storage = make_storage(
+ 			   column<DeletedMessage>(&DeletedMessage::dialogId),
+ 			   column<DeletedMessage>(&DeletedMessage::topicId),
+ 			   column<DeletedMessage>(&DeletedMessage::messageId)),
++	make_index("idx_deleted_message_window",
++		column<DeletedMessage>(&DeletedMessage::userId),
++		column<DeletedMessage>(&DeletedMessage::dialogId),
++		column<DeletedMessage>(&DeletedMessage::messageId)),
+ 	make_index("idx_deleted_message_preview",
+ 		column<DeletedMessage>(&DeletedMessage::userId),
+ 		column<DeletedMessage>(&DeletedMessage::dialogId),
+@@ -291,18 +299,24 @@ void runMigrations(decltype(storage) &storage) {
+ namespace AyuDatabase {
+ namespace {
+ 
++std::mutex RevisionMutex;
+ ::uint64 ArchiveRevision = 1;
+ auto ArchiveDialogRevisions = std::map<std::pair<ID, ID>, ::uint64>();
+ 
+ void NoteArchiveMutation(ID userId, ID dialogId) {
++	const auto lock = std::lock_guard(RevisionMutex);
+ 	ArchiveDialogRevisions[{ userId, dialogId }] = ++ArchiveRevision;
+ }
+ 
+ } // namespace
+ 
+-::uint64 archiveRevision() { return ArchiveRevision; }
++::uint64 archiveRevision() {
++	const auto lock = std::lock_guard(RevisionMutex);
++	return ArchiveRevision;
++}
+ 
+ ::uint64 archiveRevision(ID userId, ID dialogId) {
++	const auto lock = std::lock_guard(RevisionMutex);
+ 	const auto dialog = ArchiveDialogRevisions.find({ userId, dialogId });
+ 	const auto account = ArchiveDialogRevisions.find({ userId, 0 });
+ 	return std::max(
+@@ -326,7 +340,61 @@ void moveCurrentDatabase() {
+ 	}
+ }
+ 
++namespace {
++// Group and channel dialog ids are negative (getDialogIdFromPeer).
++// Order deletes, media updates and read flags behind pending upserts.
++thread_local bool OnArchiveThread = false;
++class GroupArchiveQueue final {
++public:
++	GroupArchiveQueue() : _thread([this] { run(); }) {}
++	~GroupArchiveQueue() {
++		{
++			const auto lock = std::lock_guard(_mutex);
++			_stopping = true;
++		}
++		_wake.notify_one();
++		_thread.join();
++	}
++	void post(std::function<void()> job) {
++		{
++			const auto lock = std::lock_guard(_mutex);
++			_jobs.push_back(std::move(job));
++		}
++		_wake.notify_one();
++	}
++private:
++	void run() {
++		OnArchiveThread = true;
++		storage.on_open = [](sqlite3 *db) { sqlite3_busy_timeout(db, 3000); };
++		while (true) {
++			auto job = std::function<void()>();
++			{
++				auto lock = std::unique_lock(_mutex);
++				_wake.wait(lock, [&] { return _stopping || !_jobs.empty(); });
++				if (_jobs.empty()) return;
++				job = std::move(_jobs.front());
++				_jobs.pop_front();
++			}
++			try { job(); } catch (const std::exception &error) {
++				LOG(("Group archive worker: %1").arg(error.what()));
++			}
++		}
++	}
++	std::mutex _mutex;
++	std::condition_variable _wake;
++	std::deque<std::function<void()>> _jobs;
++	bool _stopping = false;
++	std::thread _thread;
++};
++} // namespace
++
++void queueGroupArchive(std::function<void()> job) {
++	static GroupArchiveQueue worker;
++	worker.post(std::move(job));
++}
++
+ void initialize() {
++	storage.on_open = [](sqlite3 *db) { sqlite3_busy_timeout(db, 250); };
+ 	try {
+ 		storage.sync_schema(true);
+ 		storage.pragma.synchronous(2);
+@@ -414,6 +482,24 @@ bool putSavedMessage(const SavedMessage &message) {
+ 	}
+ }
+ 
++std::vector<SavedMessage> savedGroupPage(ID user, ID dialog, ID after, ID before, int count) {
++	return storage.get_all<SavedMessage>(where(
++		column<SavedMessage>(&SavedMessage::userId) == user and
++		column<SavedMessage>(&SavedMessage::dialogId) == dialog and
++		column<SavedMessage>(&SavedMessage::messageId) > after and
++		column<SavedMessage>(&SavedMessage::messageId) < before),
++		order_by(column<SavedMessage>(&SavedMessage::messageId)).desc(), limit(count));
++}
++
++std::vector<DeletedMessage> deletedGroupPage(ID user, ID dialog, ID after, ID before, int count) {
++	return storage.get_all<DeletedMessage>(where(
++		column<DeletedMessage>(&DeletedMessage::userId) == user and
++		column<DeletedMessage>(&DeletedMessage::dialogId) == dialog and
++		column<DeletedMessage>(&DeletedMessage::messageId) > after and
++		column<DeletedMessage>(&DeletedMessage::messageId) < before),
++		order_by(column<DeletedMessage>(&DeletedMessage::messageId)).desc(), limit(count));
++}
++
+ std::vector<SavedMessage> getSavedMessages(ID userId, ID dialogId, ID minId, ID maxId) {
+ 	try {
+ 		return storage.get_all<SavedMessage>(where(
+@@ -454,6 +540,10 @@ std::optional<SavedMessage> getLastSavedMessage(ID userId, ID dialogId) {
+ }
+ 
+ void markSavedMessagesDeleted(ID userId, ID dialogId, ID messageId) {
++	if (dialogId < 0 && !OnArchiveThread) {
++		queueGroupArchive([=] { markSavedMessagesDeleted(userId, dialogId, messageId); });
++		return;
++	}
+ 	try {
+ 		storage.transaction([&] {
+ 			storage.update_all(set(c(column<SavedMessage>(&SavedMessage::archiveDeleted)) = true),
+@@ -527,6 +617,10 @@ std::vector<SavedDialog> getSavedDialogs(ID userId) {
+ }
+ 
+ void updateSavedMedia(ID userId, ID dialogId, ID messageId, const AyuMessageBase &media) {
++	if (dialogId < 0 && !OnArchiveThread) {
++		queueGroupArchive([=] { updateSavedMedia(userId, dialogId, messageId, media); });
++		return;
++	}
+ 	if (auto saved = getSavedMessage(userId, dialogId, messageId)) {
+ 		saved->mediaPath = media.mediaPath;
+ 		saved->documentType = media.documentType;
+@@ -539,6 +633,10 @@ void updateSavedMedia(ID userId, ID dialogId, ID messageId, const AyuMessageBase
+ }
+ 
+ void removeSavedMessage(ID userId, ID dialogId, ID messageId) {
++	if (dialogId < 0 && !OnArchiveThread) {
++		queueGroupArchive([=] { removeSavedMessage(userId, dialogId, messageId); });
++		return;
++	}
+ 	try {
+ 		storage.remove_all<SavedMessage>(where(
+ 			column<SavedMessage>(&SavedMessage::userId) == userId and
+@@ -601,6 +699,10 @@ bool hasRevisions(ID userId, ID dialogId, ID messageId) {
+ }
+ 
+ void addDeletedMessage(const DeletedMessage &message) {
++	if (message.dialogId < 0 && !OnArchiveThread) {
++		queueGroupArchive([=] { addDeletedMessage(message); });
++		return;
++	}
+ 	try {
+ 		storage.begin_transaction();
+ 		const auto existing = storage.get_all<DeletedMessage>(
+@@ -782,6 +884,10 @@ void clearDeletedMessageUnreadFlags(
+ 		ID dialogId,
+ 		ID messageId,
+ 		int mask) {
++	if (dialogId < 0 && !OnArchiveThread) {
++		queueGroupArchive([=] { clearDeletedMessageUnreadFlags(userId, dialogId, messageId, mask); });
++		return;
++	}
+ 	try {
+ 		storage.update_all(
+ 			set(c(column<DeletedMessage>(&DeletedMessage::flags))
+@@ -812,6 +918,10 @@ void updateDeletedMedia(
+ 		int documentType,
+ 		const std::vector<char> &documentAttributesSerialized,
+ 		const std::string &mimeType) {
++	if (dialogId < 0 && !OnArchiveThread) {
++		queueGroupArchive([=] { updateDeletedMedia(userId, dialogId, messageId, mediaPath, documentType, documentAttributesSerialized, mimeType); });
++		return;
++	}
+ 	try {
+ 		auto message = getDeletedMessage(userId, dialogId, messageId);
+ 		if (!message) {
+@@ -834,6 +944,10 @@ void changeDeletedMessageId(
+ 		ID oldMessageId,
+ 		ID newMessageId,
+ 		const std::string &mediaPath) {
++	if (dialogId < 0 && !OnArchiveThread) {
++		queueGroupArchive([=] { changeDeletedMessageId(userId, dialogId, oldMessageId, newMessageId, mediaPath); });
++		return;
++	}
+ 	try {
+ 		const auto existing = storage.get_all<DeletedMessage>(
+ 			where(
+@@ -856,6 +970,10 @@ void changeDeletedMessageId(
+ }
+ 
+ void removeDeletedMessage(ID userId, ID dialogId, ID messageId) {
++	if (dialogId < 0 && !OnArchiveThread) {
++		queueGroupArchive([=] { removeDeletedMessage(userId, dialogId, messageId); });
++		return;
++	}
+ 	try {
+ 		storage.remove_all<DeletedMessage>(
+ 			where(
+@@ -871,6 +989,10 @@ void removeDeletedMessage(ID userId, ID dialogId, ID messageId) {
+ }
+ 
+ void clearDeletedMessages(ID userId, ID dialogId, ID topicId) {
++	if (dialogId < 0 && !OnArchiveThread) {
++		queueGroupArchive([=] { clearDeletedMessages(userId, dialogId, topicId); });
++		return;
++	}
+ 	try {
+ 		storage.remove_all<SavedMessage>(where(
+ 			column<SavedMessage>(&SavedMessage::userId) == userId and
+diff --git a/Telegram/SourceFiles/ayu/data/ayu_database.h b/Telegram/SourceFiles/ayu/data/ayu_database.h
+index 2bdd465..5519bdb 100644
+--- a/Telegram/SourceFiles/ayu/data/ayu_database.h
++++ b/Telegram/SourceFiles/ayu/data/ayu_database.h
+@@ -20,6 +20,9 @@ public:
+ namespace AyuDatabase {
+ 
+ void initialize();
++void queueGroupArchive(std::function<void()> job);
++std::vector<SavedMessage> savedGroupPage(ID user, ID dialog, ID after, ID before, int count);
++std::vector<DeletedMessage> deletedGroupPage(ID user, ID dialog, ID after, ID before, int count);
+ [[nodiscard]] uint64 archiveRevision();
+ [[nodiscard]] uint64 archiveRevision(ID userId, ID dialogId);
+ 
+diff --git a/Telegram/SourceFiles/ayu/data/messages_storage.cpp b/Telegram/SourceFiles/ayu/data/messages_storage.cpp
+index 53a10c5..b9ec9e9 100644
+--- a/Telegram/SourceFiles/ayu/data/messages_storage.cpp
++++ b/Telegram/SourceFiles/ayu/data/messages_storage.cpp
+@@ -41,6 +41,7 @@
+ #include <QtGui/QImageReader>
+ 
+ #include <algorithm>
++#include <crl/crl_async.h>
+ #include <limits>
+ #include <cstring>
+ #include <map>
+@@ -882,6 +883,13 @@ bool saveMessageSnapshot(not_null<HistoryItem*> item, const MTPMessage *source)
+ 			}
+ 		}
+ 	}
++	if (isGroupPersistenceEnabled(item->history()->peer)) {
++		AyuDatabase::queueGroupArchive([message = std::move(message)] {
++			(void)AyuDatabase::putSavedMessage(message);
++		});
++		preparePermanentMedia(item);
++		return true;
++	}
+ 	if (!AyuDatabase::putSavedMessage(message)) {
+ 		return false;
+ 	}
+@@ -1713,17 +1721,20 @@ AyuRestoredMedia restorePermanentMedia(
+ 
+ namespace {
+ 
+-[[nodiscard]] std::vector<AyuMessageBase> LoadArchivedMessages(not_null<History*> history, ID minId, ID maxId) {
+-	const auto userId = history->session().userId().bare & PeerId::kChatTypeMask;
+-	const auto dialogId = getDialogIdFromPeer(history->peer);
++[[nodiscard]] std::vector<AyuMessageBase> ReadArchiveRows(
++		ID userId, ID dialogId, ID minId, ID maxId, bool keep, int count) {
+ 	auto rows = std::map<ID, AyuMessageBase>();
+-	if (AyuSettings::getInstance().keepDeletedMessagesAfterRestart()) {
+-		for (const auto &saved : AyuDatabase::getSavedMessages(userId, dialogId, minId, maxId)) {
++	if (keep) {
++		for (const auto &saved : (count
++				? AyuDatabase::savedGroupPage(userId, dialogId, minId, maxId, count)
++				: AyuDatabase::getSavedMessages(userId, dialogId, minId, maxId))) {
+ 			rows.emplace(saved.messageId, static_cast<AyuMessageBase>(saved));
+ 		}
+ 	}
+-	for (const auto &legacy : AyuDatabase::getDeletedMessages(
+-		userId, dialogId, 0, minId, maxId, std::numeric_limits<int>::max(), "")) {
++	for (const auto &legacy : (count
++			? AyuDatabase::deletedGroupPage(userId, dialogId, minId, maxId, count)
++			: AyuDatabase::getDeletedMessages(
++				userId, dialogId, 0, minId, maxId, std::numeric_limits<int>::max(), ""))) {
+ 		const auto i = rows.find(legacy.messageId);
+ 		if (i != rows.end()
+ 			&& legacy.documentType != int(AyuMediaType::ExpiredPhoto)
+@@ -1738,6 +1749,8 @@ namespace {
+ 			rows[legacy.messageId] = std::move(merged);
+ 		}
+ 	}
++	// Both ordered streams use an exclusive cursor. Keep their newest union.
++	while (count && rows.size() > size_t(count)) rows.erase(rows.begin());
+ 	auto result = std::vector<AyuMessageBase>();
+ 	result.reserve(rows.size());
+ 	for (auto &[id, row] : rows) result.push_back(std::move(row));
+@@ -1931,6 +1944,72 @@ HistoryItem *restoreArchivedLastMessage(not_null<History*> history) {
+ 	return RestoreArchivedMessage(history, *stored, nullptr);
+ }
+ 
++void loadOlderGroupArchive(not_null<History*> history) {
++	const auto page = history->ayuPage;
++	if (!page || page->busy || !page->more || !isGroupPersistenceEnabled(history->peer)) return;
++	const auto user = history->session().userId().bare & PeerId::kChatTypeMask;
++	const auto dialog = getDialogIdFromPeer(history->peer);
++	const auto after = page->after;
++	const auto before = page->before;
++	const auto keep = page->keep;
++	const auto weak = std::weak_ptr<History::GroupPage>(page);
++	page->busy = true;
++	// Only the main thread touches History. Unload or replacement expires weak.
++	AyuDatabase::queueGroupArchive([=] {
++		if (weak.expired()) return;
++		constexpr auto batch = 32;
++		auto rows = std::vector<AyuMessageBase>();
++		auto ok = true;
++		try {
++			rows = ReadArchiveRows(user, dialog, after, before, keep, batch);
++		} catch (const std::exception &error) {
++			ok = false;
++			LOG(("Group archive read failed: %1").arg(error.what()));
++		}
++		if (weak.expired()) return;
++		const auto revision = AyuDatabase::archiveRevision(user, dialog);
++		crl::on_main([=, rows = std::move(rows)] {
++			const auto active = weak.lock();
++			if (!active || active != history->ayuPage) return;
++			active->busy = false;
++			if (ok && revision != AyuDatabase::archiveRevision(user, dialog)) {
++				loadOlderGroupArchive(history);
++				return;
++			}
++			if (!ok || !isGroupPersistenceEnabled(history->peer)
++				|| keep != AyuSettings::getInstance().keepDeletedMessagesAfterRestart()
++				|| !history->beginAyuArchiveRestore()) {
++				history->ayuPage.reset();
++				return;
++			}
++			const auto finish = gsl::finally([&] { history->endAyuArchiveRestore(); });
++			const auto range = ComputeLoadedServerRange(history);
++			auto injected = std::map<MsgId, MsgId>();
++			for (const auto item : history->clientSideMessages()) {
++				if (const auto id = item->ayuOriginalMessageId()) injected.emplace(id, item->id);
++			}
++			active->revision = revision;
++			active->more = rows.size() == batch;
++			if (!rows.empty()) active->before = rows.front().messageId;
++			auto attached = false;
++			for (const auto &row : rows) {
++				const auto id = MsgId(row.messageId);
++				if (!LoadedRangeCovers(history, range, id)) continue;
++				const auto i = injected.find(id);
++				const auto existing = i == injected.end() ? nullptr
++					: history->owner().message(history->peer, i->second);
++				const auto item = RestoreArchivedMessage(history, row, existing, true);
++				if (item && !item->mainView() && (item->isLocal() || item->isDeleted() || item->ayuExpiredMediaType())) {
++					history->attachAyuPageItem(item);
++					attached = true;
++				}
++			}
++			if (attached) history->owner().notifyHistoryChangeDelayed(history);
++			if (active->more && (!attached || active->after > 0)) loadOlderGroupArchive(history);
++		});
++	});
++}
++
+ void reinjectPermanentMedia(not_null<History*> history) {
+ 	const auto peer = history->peer;
+ 	if (!IsPersistentDialog(peer) || !history->beginAyuArchiveRestore()) {
+@@ -1957,7 +2036,21 @@ void reinjectPermanentMedia(not_null<History*> history) {
+ 	const auto revision = AyuDatabase::archiveRevision(userId, dialogId);
+ 	const auto keep = AyuSettings::getInstance().keepDeletedMessagesAfterRestart();
+ 	if (history->ayuArchiveAlreadyReconciled(revision, range.minId, range.maxId, keep)) return;
+-	const auto messages = LoadArchivedMessages(history, minId, maxId);
++	if (peer->isChat() || peer->isMegagroup()) {
++		const auto upper = maxId ? maxId : ID(ServerMaxMsgId.bare);
++		auto &page = history->ayuPage;
++		if (!page || page->after != minId || page->upper != upper || page->keep != keep
++				|| (!page->busy && page->revision != revision)) {
++			page = std::make_shared<History::GroupPage>();
++			page->after = minId;
++			page->upper = page->before = upper;
++			page->keep = keep;
++			page->revision = revision;
++			loadOlderGroupArchive(history);
++		}
++		return;
++	}
++	const auto messages = ReadArchiveRows(userId, dialogId, minId, maxId, keep, 0);
+ 	// Build this once rather than scanning all cached snapshots for every row.
+ 	auto injected = std::map<MsgId, MsgId>();
+ 	for (const auto item : history->clientSideMessages()) {
+@@ -2004,6 +2097,14 @@ void markArchivedMessagesRead(
+ 	if (!IsPersistentDialog(history->peer) || !IsServerMsgId(tillId)) {
+ 		return;
+ 	}
++	if (isGroupPersistenceEnabled(history->peer)) {
++		const auto user = history->session().userId().bare & PeerId::kChatTypeMask;
++		const auto dialog = getDialogIdFromPeer(history->peer);
++		AyuDatabase::queueGroupArchive([=] {
++			AyuDatabase::markDeletedMessagesRead(user, dialog, tillId.bare, outgoing);
++		});
++		return;
++	}
+ 	AyuDatabase::markDeletedMessagesRead(
+ 		history->session().userId().bare & PeerId::kChatTypeMask,
+ 		getDialogIdFromPeer(history->peer),
+diff --git a/Telegram/SourceFiles/ayu/data/messages_storage.h b/Telegram/SourceFiles/ayu/data/messages_storage.h
+index 622aab4..3e2859c 100644
+--- a/Telegram/SourceFiles/ayu/data/messages_storage.h
++++ b/Telegram/SourceFiles/ayu/data/messages_storage.h
+@@ -63,6 +63,7 @@ void messageIdChanged(not_null<HistoryItem*> item, ID oldMessageId);
+ [[nodiscard]] AyuRestoredMedia restorePermanentMedia(
+ 	not_null<History*> history,
+ 	const AyuMessageBase &message);
++void loadOlderGroupArchive(not_null<History*> history);
+ void reinjectPermanentMedia(not_null<History*> history);
+ [[nodiscard]] HistoryItem *restoreArchivedLastMessage(
+ 	not_null<History*> history);
+diff --git a/Telegram/SourceFiles/history/history.cpp b/Telegram/SourceFiles/history/history.cpp
+index e526c5d..a687381 100644
+--- a/Telegram/SourceFiles/history/history.cpp
++++ b/Telegram/SourceFiles/history/history.cpp
+@@ -694,6 +694,7 @@ not_null<HistoryItem*> History::insertItem(
+ 	const auto &[i, ok] = _items.insert(std::move(item));
+ 
+ 	const auto result = i->get();
++	if (result->isDeleted() || result->ayuExpiredMediaType()) trackAyuArchivedItem(result->id);
+ 	owner().registerMessage(result);
+ 
+ 	Ensures(ok);
+@@ -752,6 +753,7 @@ void History::destroyMessage(not_null<HistoryItem*> item) {
+ 
+ 	// hack for Hide message
+ 	if (i != end(_items)) {
++		_ayuArchivedIds.erase(itemId);
+ 		_items.erase(i);
+ 	}
+ 
+@@ -4087,6 +4089,11 @@ void History::forceFullResize() {
+ 	_flags |= Flag::HasPendingResizedItems;
+ }
+ 
++bool History::keepAyuGroupPositionOnSend() const {
++	return (peer->isChat() || peer->isMegagroup())
++		&& !isEmpty() && !loadedAtBottom();
++}
++
+ bool History::prepareAyuGroupOpen(MsgId showAt) {
+ 	if ((!peer->isChat() && !peer->isMegagroup())
+ 		|| _ayuArchiveMutationDepth
+@@ -4171,19 +4178,40 @@ bool History::prepareAyuGroupOpen(MsgId showAt) {
+ 	_firstUnreadView = nullptr;
+ 	_loadedAtTop = _loadedAtTop && (first == 0);
+ 	_loadedAtBottom = _loadedAtBottom && (till == ids.size());
+-	for (auto i = ids.size(); i != 0;) {
+-		--i;
+-		if (i >= first && i < till) {
+-			continue;
+-		}
+-		if (const auto item = owner().message(ids[i])) {
+-			if (item == _joinedMessage) {
+-				removeJoinedMessage();
+-			} else {
+-				item->removeMainView(Data::ViewRemovalReason::Detached);
+-			}
+-		}
++	// Keep the existing elements and scroll anchor. Erase complete blocks
++	// at the two ends and compact only the boundary blocks.
++	auto offset = size_t(0);
++	auto dropJoined = false;
++	for (const auto &block : blocks) {
++		auto &rows = block->messages;
++		const auto count = rows.size();
++		const auto lo = first > offset ? std::min(count, first - offset) : size_t(0);
++		const auto hi = till > offset ? std::min(count, till - offset) : size_t(0);
++		offset += count;
++		if (!lo && hi == count) continue;
++		for (auto j = size_t(0); j < count; ++j) {
++			if (j >= lo && j < hi) continue;
++			const auto view = rows[j].get();
++			const auto item = view->data();
++			dropJoined = dropJoined || item == _joinedMessage;
++			owner().notifyViewAboutToBeRemoved(view, Data::ViewRemovalReason::Detached);
++			item->clearMainView();
++		}
++		rows.erase(rows.begin() + hi, rows.end());
++		rows.erase(rows.begin(), rows.begin() + lo);
++		if (lo) {
++			for (auto j = 0; j < int(rows.size()); ++j) rows[j]->setIndexInBlock(j);
++		}
++	}
++	while (!blocks.empty() && blocks.front()->messages.empty()) blocks.pop_front();
++	while (!blocks.empty() && blocks.back()->messages.empty()) blocks.pop_back();
++	for (auto j = 0; j < int(blocks.size()); ++j) blocks[j]->setIndexInHistory(j);
++	if (dropJoined) removeJoinedMessage();
++	if (!blocks.empty()) {
++		blocks.front()->messages.front()->previousInBlocksChanged();
++		blocks.back()->messages.back()->nextInBlocksRemoved();
+ 	}
++	ayuPage.reset();
+ 	_ayuArchiveReconciliation.reset();
+ 	setHasPendingResizedItems();
+ 	calculateFirstUnreadMessage();
+@@ -4634,9 +4662,14 @@ void History::checkLocalMessages() {
+ 			candidates.push_back(item->id);
+ 		}
+ 	}
+-	for (const auto &item : _items) {
+-		if ((item->isDeleted() || item->ayuExpiredMediaType()) && item->isRegular()
+-			&& !item->mainView() && goodArchivedItem(item.get())) {
++	const auto stop = (!loadedAtBottom() && lastServerId)
++		? _ayuArchivedIds.upper_bound(lastServerId) : _ayuArchivedIds.end();
++	for (auto i = (!loadedAtTop() && firstServerId)
++			? _ayuArchivedIds.lower_bound(firstServerId) : _ayuArchivedIds.begin();
++			i != stop && i != _ayuArchivedIds.end(); ++i) {
++		const auto item = owner().message(peer, *i);
++		if (item && (item->isDeleted() || item->ayuExpiredMediaType()) && item->isRegular()
++			&& !item->mainView() && goodArchivedItem(item)) {
+ 			candidates.push_back(item->id);
+ 		}
+ 	}
+@@ -4860,8 +4893,7 @@ void History::releaseAyuArchivedCache() {
+ 	};
+ 	auto remove = std::vector<not_null<HistoryItem*>>();
+ 	auto ids = std::vector<MsgId>();
+-	for (const auto &owned : _items) {
+-		const auto item = owned.get();
++	for (const auto item : _clientSideMessages) {
+ 		if (canRelease(item)) {
+ 			remove.push_back(item);
+ 			ids.push_back(item->id);
+@@ -4890,6 +4922,7 @@ void History::clear(ClearType type, bool markEmpty) {
+ 			restoreAyuChatListEntry();
+ 		}
+ 	});
++	ayuPage.reset();
+ 	_ayuArchiveReconciliation.reset();
+ 	if (type != ClearType::Unload) AyuMessages::markSavedHistoryDeleted(this);
+ 	_unreadBarView = nullptr;
+@@ -5026,8 +5059,13 @@ int History::unloadAyuGroupCache() {
+ 		const auto i = _items.find(lookup);
+ 		lookup.release();
+ 		if (i != _items.end()) {
++			_ayuArchivedIds.erase(item->id);
+ 			owner().unregisterMessage(item, true);
+-			_items.erase(i);
++			auto key = std::unique_ptr<HistoryItem>(item);
++			const auto current = _items.find(key);
++			key.release();
++			if (current == _items.end()) continue;
++			_items.erase(current);
+ 			++released;
+ 		}
+ 	}
+diff --git a/Telegram/SourceFiles/history/history.h b/Telegram/SourceFiles/history/history.h
+index f74cf1d..16ba203 100644
+--- a/Telegram/SourceFiles/history/history.h
++++ b/Telegram/SourceFiles/history/history.h
+@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #pragma once
+ 
++#include <set>
++#include <memory>
+ #include "data/data_types.h"
+ #include "data/data_peer.h"
+ #include "data/data_drafts.h"
+@@ -104,6 +106,18 @@ public:
+ 
+ 	[[nodiscard]] HistoryItem *joinedMessageInstance() const;
+ 	void checkLocalMessages();
++	void trackAyuArchivedItem(MsgId id) {
++		if (IsServerMsgId(id)) _ayuArchivedIds.insert(id);
++	}
++	struct GroupPage {
++		int64 after = 0, before = 0, upper = 0;
++		bool busy = false, keep = false, more = true;
++		uint64 revision = 0;
++	};
++	std::shared_ptr<GroupPage> ayuPage;
++	void attachAyuPageItem(not_null<HistoryItem*> item) {
++		if (!item->mainView()) insertMessageToBlocks(item);
++	}
+ 	[[nodiscard]] bool ayuServerHistoryEmpty() const;
+ 	void removeJoinedMessage();
+ 	void removeNewPeerMessages();
+@@ -292,6 +306,7 @@ public:
+ 	void resizeToWidth(int newWidth);
+ 	void forceFullResize();
+ 	bool prepareAyuGroupOpen(MsgId showAt);
++	[[nodiscard]] bool keepAyuGroupPositionOnSend() const;
+ 	int height() const;
+ 
+ 	void itemRemoved(not_null<HistoryItem*> item);
+@@ -676,6 +691,7 @@ private:
+ 	bool _ayuServerHistoryEmpty = false;
+ 	bool _ayuCheckingLocalMessages = false;
+ 	bool _ayuRestoringArchive = false;
++	std::set<MsgId> _ayuArchivedIds;
+ 	int _ayuArchiveMutationDepth = 0;
+ 	base::flat_set<MsgId> _ayuDestroyingMessages;
+ 	struct AyuArchiveReconciliation {
+diff --git a/Telegram/SourceFiles/history/history_item.cpp b/Telegram/SourceFiles/history/history_item.cpp
+index 72d9dd0..76fb2ac 100644
+--- a/Telegram/SourceFiles/history/history_item.cpp
++++ b/Telegram/SourceFiles/history/history_item.cpp
+@@ -2785,6 +2785,7 @@ void HistoryItem::markAyuMediaExpired(bool video) {
+ 	}
+ 	applyEditionToHistoryCleared();
+ 	_ayuExpiredMediaType = type;
++	_history->trackAyuArchivedItem(id);
+ 	_unsupportedTTL = 0;
+ 	_flags &= ~MessageFlag::MediaIsUnread;
+ 	updateServiceText({
+@@ -2812,6 +2813,7 @@ void HistoryItem::clearMediaAsExpired() {
+ 		const auto expiredVideo = document->isVideoFile();
+ 		applyEditionToHistoryCleared();
+ 		_ayuExpiredMediaType = expiredVideo ? 2 : 0;
++		_history->trackAyuArchivedItem(id);
+ 		auto text = (document->isVideoFile()
+ 			? tr::lng_ttl_video_expired
+ 			: document->isVoiceMessage()
+@@ -4075,6 +4077,7 @@ void HistoryItem::restoreAyuReply(MsgId target, uint64 peer) {
+ 
+ void HistoryItem::setDeleted() {
+ 	_deleted = true;
++	_history->trackAyuArchivedItem(id);
+ 	_deletedAnimated = true;
+ 	ayuRememberGroupText();
+ 
+diff --git a/Telegram/SourceFiles/history/history_widget.cpp b/Telegram/SourceFiles/history/history_widget.cpp
+index d37e032..988f479 100644
+--- a/Telegram/SourceFiles/history/history_widget.cpp
++++ b/Telegram/SourceFiles/history/history_widget.cpp
+@@ -227,6 +227,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ 
+ // AyuGram includes
+ #include "ayu/ayu_settings.h"
++#include "ayu/data/messages_storage.h"
+ #include "ayu/features/filters/filters_cache_controller.h"
+ #include "ayu/utils/telegram_helpers.h"
+ #include "ayu/features/message_shot/message_shot.h"
+@@ -1348,7 +1349,12 @@ HistoryWidget::HistoryWidget(
+ 				});
+ 			}
+ 		} else {
+-			fastShowAtEnd(action.history);
++			// Do not discard the reading anchor when sending from an older slice.
++			const auto keepScroll = _peer && (_peer->isChat() || _peer->isMegagroup())
++				&& _scroll->scrollTop() < _scroll->scrollTopMax();
++			if (!keepScroll && !action.history->keepAyuGroupPositionOnSend()) {
++				fastShowAtEnd(action.history);
++			}
+ 			if (!_justMarkingAsRead
+ 				&& cancelReplyOrSuggest(lastKeyboardUsed)
+ 				&& !action.clearDraft) {
+@@ -5345,6 +5351,9 @@ void HistoryWidget::preloadHistoryByScroll() {
+ 		loadMessagesDown();
+ 	}
+ 	if (scrollTop <= kPreloadHeightsCount * scrollHeight) {
++		if (_history && _history->ayuPage && _history->ayuPage->more) {
++			AyuMessages::loadOlderGroupArchive(_history);
++		}
+ 		loadMessages();
+ 	}
+ 	if (session().supportMode()) {

@@ -1,4 +1,4 @@
-name: AyuGram v25-6-7-r3 media mosaic
+name: AyuGram v25-6-7-r4 group window and incremental build
 permissions:
   contents: read
 concurrency:
@@ -99,6 +99,8 @@ jobs:
                     digest = hashlib.sha256(content.encode()).hexdigest()
                     if digest != "6149cd9cee86a3b5c104f702eb4b55c46d5a83751fae0d4981df6a57d726e539":
                         raise RuntimeError("Unexpected r3 packaging script")
+                    content = content.replace("25-6-7-r3", "25-6-7-r4")
+                    digest = hashlib.sha256(content.encode()).hexdigest()
                 extension = "ps1" if shell == "pwsh" else "cmd"
                 filename = f"step-{index:02d}.{extension}"
                 disk_content = content.replace("\n", "\r\n") if shell == "cmd" else content
@@ -204,7 +206,7 @@ jobs:
         header = v.read_text(encoding="utf-8").replace("25-6-7-r1", "25-6-7-r3").encode()
         if hashlib.sha256(header).hexdigest() != "b25cd629e1cef467d9ba15819a4942156a735c543db090869bd3d6836763d9d6":
             raise RuntimeError("Unexpected r3 version header")
-        v.write_bytes(header)
+        v.write_bytes(header.replace(b"25-6-7-r3", b"25-6-7-r4"))
     - name: Pixelate media thumbnails and album tiles
       shell: python
       run: |
@@ -331,6 +333,27 @@ jobs:
       shell: pwsh
       run: |
         & "$env:RUNNER_TEMP\ayu-recipe-v25-6-7-r1\step-14.ps1"
+    - name: Apply group history fixes and validate incremental cache
+      shell: python
+      run: |
+        from pathlib import Path
+        import os, sys, subprocess
+        build = Path(os.environ["BUILD_ROOT"]) / "tdesktop"
+        temp = Path(os.environ["RUNNER_TEMP"])
+        patch = Path("fixes/group-window.patch").read_bytes().replace(b"\r\n", b"\n")
+        subprocess.run(["git","-C",str(build),"apply","--whitespace=error","-"],input=patch,check=True)
+        helper = temp / "ayu-main_cache-v25-6-7-r1.py"
+        subprocess.run([sys.executable,"fixes/cache.py",helper],check=True)
+        subprocess.run([sys.executable,"fixes/test_cache.py",helper],check=True)
+        subprocess.run([sys.executable,"fixes/test_pages.py"],check=True)
+        subprocess.run([sys.executable,"fixes/stress.py",temp/"ayu-verify-group-open-v25-6-7-r1.py",temp/"group-stress.py"],check=True)
+    - name: Test group opening and sends at 10k, 50k and 100k messages
+      shell: cmd
+      run: |
+        call "%VSDEVCMD%" -vcvars_ver=14.44
+        if errorlevel 1 exit /b 1
+        python "%RUNNER_TEMP%\group-stress.py" --source "%BUILD_ROOT%\tdesktop" --compiler cl --report "%RUNNER_TEMP%\ayu-build-errors-v25-6-7-r1.txt"
+        if errorlevel 1 exit /b 1
     - name: Select bounded parallelism and a compatible dependency cache
       id: build_config
       shell: pwsh
@@ -366,9 +389,9 @@ jobs:
           "039ec86c07d1faf4bc7ba3df508deda2fd3f0221199c610874e7ef23d61ceb7c"
         )
         $mainFingerprint = [Convert]::ToHexString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes(($mainInputs -join "`n")))).ToLowerInvariant()
-        $mainPrefix = "ayu-main-win64-pch-safe-v2-$mainFingerprint-"
+        $mainPrefix = "ayu-main-win64-pch-safe-v3-$mainFingerprint-"
         "main-prefix=$mainPrefix" | Out-File $env:GITHUB_OUTPUT -Encoding utf8 -Append
-        "main-key=$mainPrefix$env:PATCH_SHA256-r3" | Out-File $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        "main-key=${mainPrefix}$env:GITHUB_SHA" | Out-File $env:GITHUB_OUTPUT -Encoding utf8 -Append
         "AYU_MAIN_CACHE_IDENTITY=$mainPrefix" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
         "AYU_MAIN_CACHE_DIR=$env:RUNNER_TEMP\ayu-main-build-cache-v2" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
         "AYU_MAIN_CACHE_CONFIGURATION=Release" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
@@ -438,13 +461,13 @@ jobs:
       continue-on-error: true
       shell: cmd
       run: python "%RUNNER_TEMP%\ayu-clock.py" report
-    - name: Verify the compiled r3 version
+    - name: Verify the compiled r4 version
       shell: python
       run: |
         import os
         from pathlib import Path
         exe = (Path(os.environ["BUILD_ROOT"]) / "tdesktop/out/Release/AyuGram.exe").read_bytes()
-        if b"25-6-7-r3" not in exe or b"25-6-7-r1" in exe:
+        if b"25-6-7-r4" not in exe or b"25-6-7-r1" in exe:
             raise RuntimeError("Unexpected executable build version")
     - name: Create the portable ZIP
       shell: pwsh
@@ -453,10 +476,10 @@ jobs:
     - name: Upload the finished program
       uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
       with:
-        name: AyuGram-v7.0.9-self-destruct-persistence-reuse-v25-6-7-r3
+        name: AyuGram-v7.0.9-self-destruct-persistence-reuse-v25-6-7-r4
         path: |
-          output/AyuGram-v7.0.9-self-destruct-persistence-reuse-v25-6-7-r3.zip
-          output/AyuGram-v7.0.9-self-destruct-persistence-reuse-v25-6-7-r3.zip.sha256
+          output/AyuGram-v7.0.9-self-destruct-persistence-reuse-v25-6-7-r4.zip
+          output/AyuGram-v7.0.9-self-destruct-persistence-reuse-v25-6-7-r4.zip.sha256
         if-no-files-found: error
         compression-level: 0
         retention-days: 1
@@ -487,7 +510,7 @@ jobs:
       if: failure() && !cancelled()
       uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
       with:
-        name: AyuGram-build-errors-v25-6-7-r3
+        name: AyuGram-build-errors-v25-6-7-r4
         path: ${{ runner.temp }}/ayu-build-errors-v25-6-7-r1.txt
         if-no-files-found: ignore
         retention-days: 7
@@ -496,7 +519,9 @@ on:
   push:
     branches:
     - main
+    - fix/ayu-group-window-r4
     paths:
+    - fixes/**
     - .github/workflows/v25-6-7-r3.yml
 
 # BEGIN RECIPE
