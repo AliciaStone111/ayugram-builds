@@ -456,7 +456,7 @@ index 622aab4..3e2859c 100644
  [[nodiscard]] HistoryItem *restoreArchivedLastMessage(
  	not_null<History*> history);
 diff --git a/Telegram/SourceFiles/history/history.cpp b/Telegram/SourceFiles/history/history.cpp
-index e526c5d..a687381 100644
+index e526c5d..b72409e 100644
 --- a/Telegram/SourceFiles/history/history.cpp
 +++ b/Telegram/SourceFiles/history/history.cpp
 @@ -694,6 +694,7 @@ not_null<HistoryItem*> History::insertItem(
@@ -540,7 +540,18 @@ index e526c5d..a687381 100644
  	_ayuArchiveReconciliation.reset();
  	setHasPendingResizedItems();
  	calculateFirstUnreadMessage();
-@@ -4634,9 +4662,14 @@ void History::checkLocalMessages() {
+@@ -4551,6 +4579,10 @@ void History::insertMessageToBlocks(not_null<HistoryItem*> item) {
+ 	finishBuildingFrontBlock();
+ }
+ 
++void History::attachAyuPageItem(not_null<HistoryItem*> item) {
++	if (!item->mainView()) insertMessageToBlocks(item);
++}
++
+ bool History::ayuServerHistoryEmpty() const {
+ 	return _ayuServerHistoryEmpty;
+ }
+@@ -4634,9 +4666,14 @@ void History::checkLocalMessages() {
  			candidates.push_back(item->id);
  		}
  	}
@@ -558,7 +569,7 @@ index e526c5d..a687381 100644
  			candidates.push_back(item->id);
  		}
  	}
-@@ -4860,8 +4893,7 @@ void History::releaseAyuArchivedCache() {
+@@ -4860,8 +4897,7 @@ void History::releaseAyuArchivedCache() {
  	};
  	auto remove = std::vector<not_null<HistoryItem*>>();
  	auto ids = std::vector<MsgId>();
@@ -568,7 +579,7 @@ index e526c5d..a687381 100644
  		if (canRelease(item)) {
  			remove.push_back(item);
  			ids.push_back(item->id);
-@@ -4890,6 +4922,7 @@ void History::clear(ClearType type, bool markEmpty) {
+@@ -4890,6 +4926,7 @@ void History::clear(ClearType type, bool markEmpty) {
  			restoreAyuChatListEntry();
  		}
  	});
@@ -576,7 +587,7 @@ index e526c5d..a687381 100644
  	_ayuArchiveReconciliation.reset();
  	if (type != ClearType::Unload) AyuMessages::markSavedHistoryDeleted(this);
  	_unreadBarView = nullptr;
-@@ -5026,8 +5059,13 @@ int History::unloadAyuGroupCache() {
+@@ -5026,8 +5063,13 @@ int History::unloadAyuGroupCache() {
  		const auto i = _items.find(lookup);
  		lookup.release();
  		if (i != _items.end()) {
@@ -592,7 +603,7 @@ index e526c5d..a687381 100644
  		}
  	}
 diff --git a/Telegram/SourceFiles/history/history.h b/Telegram/SourceFiles/history/history.h
-index f74cf1d..16ba203 100644
+index f74cf1d..cbe76e8 100644
 --- a/Telegram/SourceFiles/history/history.h
 +++ b/Telegram/SourceFiles/history/history.h
 @@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
@@ -604,7 +615,7 @@ index f74cf1d..16ba203 100644
  #include "data/data_types.h"
  #include "data/data_peer.h"
  #include "data/data_drafts.h"
-@@ -104,6 +106,18 @@ public:
+@@ -104,6 +106,16 @@ public:
  
  	[[nodiscard]] HistoryItem *joinedMessageInstance() const;
  	void checkLocalMessages();
@@ -617,13 +628,11 @@ index f74cf1d..16ba203 100644
 +		uint64 revision = 0;
 +	};
 +	std::shared_ptr<GroupPage> ayuPage;
-+	void attachAyuPageItem(not_null<HistoryItem*> item) {
-+		if (!item->mainView()) insertMessageToBlocks(item);
-+	}
++	void attachAyuPageItem(not_null<HistoryItem*> item);
  	[[nodiscard]] bool ayuServerHistoryEmpty() const;
  	void removeJoinedMessage();
  	void removeNewPeerMessages();
-@@ -292,6 +306,7 @@ public:
+@@ -292,6 +304,7 @@ public:
  	void resizeToWidth(int newWidth);
  	void forceFullResize();
  	bool prepareAyuGroupOpen(MsgId showAt);
@@ -631,7 +640,7 @@ index f74cf1d..16ba203 100644
  	int height() const;
  
  	void itemRemoved(not_null<HistoryItem*> item);
-@@ -676,6 +691,7 @@ private:
+@@ -676,6 +689,7 @@ private:
  	bool _ayuServerHistoryEmpty = false;
  	bool _ayuCheckingLocalMessages = false;
  	bool _ayuRestoringArchive = false;
